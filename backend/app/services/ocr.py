@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import mimetypes
+import re
 import time
 from dataclasses import dataclass
 import pymupdf as fitz
@@ -14,14 +15,15 @@ from google.genai import types
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 from app.core.config import settings
+from app.services.flagSmithService import assign_ocr_variant, is_gemini_enabled
 from app.services.imagePreprocess import preprocess_for_ocr
 
 gemini_client = (
     genai.Client(
         api_key=settings.GEMINI_API_KEY,
         http_options=types.HttpOptions(
-            timeout=60_000,  # 35 seconds per request (in ms)
-            retry_options=types.HttpRetryOptions(attempts=1),  # fail fast to next model
+            timeout=25_000,
+            retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
     if settings.GEMINI_API_KEY
@@ -29,9 +31,9 @@ gemini_client = (
 )
 
 GEMINI_VISION_MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
 ]
 
 groq_vision_llm = (
@@ -46,18 +48,42 @@ groq_vision_llm = (
 )
 
 VISION_OCR_PROMPT = (
-    "Transcribe this exam page verbatim. "
+    "Transcribe this exam page verbatim in plain text (NO LaTeX or $ signs). "
     "Use standard Unicode logic/math symbols (∀, ∃, ¬, ∧, ∨, →, ↔). "
     "Preserve question labels like (a), (b), (e), (f), (g) and step numbers exactly as written. "
     "CRITICAL: Do NOT solve the questions or fix any mistakes—transcribe exactly what is written. "
     "If a word or symbol is genuinely illegible, mark it as [illegible]."
 )
 
+LATEX_TO_UNICODE = {
+    r"\\forall": "∀",
+    r"\\exists": "∃",
+    r"\\neg": "¬",
+    r"\\lnot": "¬",
+    r"\\wedge": "∧",
+    r"\\land": "∧",
+    r"\\vee": "∨",
+    r"\\lor": "∨",
+    r"\\rightarrow": "→",
+    r"\\to": "→",
+    r"\\Rightarrow": "→",
+    r"\\leftrightarrow": "↔",
+    r"\\iff": "↔",
+}
+
+
+def _clean_ocr_latex(text: str) -> str:
+    cleaned = text.replace("$", "")
+    for pattern, symbol in LATEX_TO_UNICODE.items():
+        cleaned = re.sub(pattern, symbol, cleaned)
+    return cleaned
+
 
 @dataclass
 class OCRResult:
     text: str
     ocr_confidence: float
+    ocr_variant: str = "native"
 
 
 def _resize_for_vision(image: Image.Image, max_width: int = 1600) -> Image.Image:
@@ -92,13 +118,12 @@ def _ocr_with_gemini(raw_image: Image.Image) -> tuple[str, float]:
                     contents=[VISION_OCR_PROMPT, img],
                     config=types.GenerateContentConfig(temperature=0.0),
                 )
-                text = (response.text or "").strip()
+                text = _clean_ocr_latex((response.text or "").strip())
                 if text:
                     conf = _score_vision_text(text, base_conf=0.92)
                     print(
                         f"GEMINI OCR [{model_name}] extracted {len(text)} chars (conf={conf})"
                     )
-                    print("gemini", text)
                     return text, conf
             except Exception as exc:
                 last_exc = exc
@@ -134,10 +159,9 @@ def _ocr_with_groq_backup(raw_image: Image.Image) -> tuple[str, float]:
         ]
     )
     response = groq_vision_llm.invoke([msg])
-    text = str(response.content).strip()
+    text = _clean_ocr_latex(str(response.content).strip())
     conf = _score_vision_text(text, base_conf=0.90)
     print(f"GROQ VISION BACKUP extracted {len(text)} chars (conf={conf})")
-    print("groq", text)
     return text, conf
 
 
@@ -149,29 +173,32 @@ def _ocr_page_with_confidence(processed_image: Image.Image) -> tuple[str, list[f
         for conf, word in zip(data["conf"], data["text"])
         if str(conf) != "-1" and float(conf) >= 0 and word.strip()
     ]
-    print("tesseract", text)
     return text, confidences
 
 
 def _ocr_with_fallback(
-    raw_image: Image.Image, enhance_scan: bool
+    raw_image: Image.Image,
+    enhance_scan: bool,
+    variant: str = "gemini_vision",
 ) -> tuple[str, list[float]]:
-    if gemini_client:
-        try:
-            text, conf = _ocr_with_gemini(raw_image)
-            if text:
-                return text, [conf]
-        except Exception as exc:
-            print(f"Gemini OCR failed, falling back to Groq Vision: {exc}")
+    if variant != "tesseract_opencv" and is_gemini_enabled():
+        if gemini_client:
+            try:
+                text, conf = _ocr_with_gemini(raw_image)
+                if text:
+                    return text, [conf]
+            except Exception as exc:
+                print(f"Gemini OCR failed, falling back to Groq Vision: {exc}")
 
-    if groq_vision_llm:
-        try:
-            text, conf = _ocr_with_groq_backup(raw_image)
-            if text:
-                return text, [conf]
-        except Exception as exc:
-            print(f"Groq Vision failed, falling back to Tesseract: {exc}")
+        if groq_vision_llm:
+            try:
+                text, conf = _ocr_with_groq_backup(raw_image)
+                if text:
+                    return text, [conf]
+            except Exception as exc:
+                print(f"Groq Vision failed, falling back to Tesseract: {exc}")
 
+    print("Using Tesseract + OpenCV OCR pipeline")
     processed_image = preprocess_for_ocr(raw_image, enhance_scan=enhance_scan)
     text, confs = _ocr_page_with_confidence(processed_image)
 
@@ -179,8 +206,6 @@ def _ocr_with_fallback(
         rgb_image = raw_image.convert("RGB")
         text, confs = _ocr_page_with_confidence(rgb_image)
 
-    avg_conf = (sum(confs) / len(confs)) if confs else 0.0
-    print(text)
     return text, confs
 
 
@@ -194,7 +219,6 @@ def _extract_native_pdf_text(file_bytes: bytes) -> str:
                 native_pages.append(f"--- Page {idx + 1} ---\n{page_text}")
     finally:
         doc.close()
-    print("\n\n".join(native_pages).strip())
     return "\n\n".join(native_pages).strip()
 
 
@@ -203,29 +227,40 @@ def _extract_sync(
     filename: str,
     content_type: str | None = None,
     enhance_scan: bool = True,
+    submission_id: str | None = None,
 ) -> OCRResult:
     extracted_pages: list[str] = []
     all_confidences: list[float] = []
 
     is_pdf = content_type == "application/pdf" or filename.lower().endswith(".pdf")
     if is_pdf:
-        # 1. Extract native selectable text first (for digital question papers)
         combined_native = _extract_native_pdf_text(file_bytes)
         if len(combined_native) >= 30:
-            return OCRResult(text=combined_native, ocr_confidence=1.0)
+            return OCRResult(
+                text=combined_native, ocr_confidence=1.0, ocr_variant="native"
+            )
 
-        # 2. Scanned PDF -> render pages and run Gemini Vision / Groq / Tesseract OCR
+        variant = assign_ocr_variant(submission_id) if submission_id else "gemini_vision"
+        if not is_gemini_enabled():
+            variant = "tesseract_opencv"
+
         pages = convert_from_bytes(file_bytes, dpi=200)
         for idx, page_image in enumerate(pages):
             text, page_confs = _ocr_with_fallback(
-                page_image, enhance_scan=enhance_scan
+                page_image, enhance_scan=enhance_scan, variant=variant
             )
             if text.strip():
                 extracted_pages.append(f"--- Page {idx + 1} ---\n{text.strip()}")
                 all_confidences.extend(page_confs)
     else:
+        variant = assign_ocr_variant(submission_id) if submission_id else "gemini_vision"
+        if not is_gemini_enabled():
+            variant = "tesseract_opencv"
+
         image = Image.open(io.BytesIO(file_bytes))
-        text, page_confs = _ocr_with_fallback(image, enhance_scan=enhance_scan)
+        text, page_confs = _ocr_with_fallback(
+            image, enhance_scan=enhance_scan, variant=variant
+        )
         if text.strip():
             extracted_pages.append(text.strip())
             all_confidences.extend(page_confs)
@@ -238,6 +273,7 @@ def _extract_sync(
     return OCRResult(
         text="\n\n".join(extracted_pages).strip(),
         ocr_confidence=avg_confidence,
+        ocr_variant=variant,
     )
 
 
@@ -246,9 +282,10 @@ async def extract_text_from_bytes(
     filename: str,
     content_type: str | None = None,
     enhance_scan: bool = True,
+    submission_id: str | None = None,
 ) -> OCRResult:
     return await asyncio.to_thread(
-        _extract_sync, file_bytes, filename, content_type, enhance_scan
+        _extract_sync, file_bytes, filename, content_type, enhance_scan, submission_id
     )
 
 
@@ -257,8 +294,9 @@ async def extract_text_from_file(
     filename: str,
     content_type: str | None = None,
     enhance_scan: bool = True,
+    submission_id: str | None = None,
 ) -> OCRResult:
     guessed_type = content_type or mimetypes.guess_type(filename)[0]
     return await extract_text_from_bytes(
-        file_bytes, filename, guessed_type, enhance_scan
+        file_bytes, filename, guessed_type, enhance_scan, submission_id
     )

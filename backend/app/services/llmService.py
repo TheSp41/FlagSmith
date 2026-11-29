@@ -6,6 +6,7 @@ from langchain_groq import ChatGroq
 from pydantic import BaseModel
 from app.core.config import settings
 from app.models.schemas import AnswerKey, PaperEvaluation
+from app.services.flagSmithService import record_grade_outcome
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -36,7 +37,6 @@ def _extract_json_block(raw: str) -> str:
 
 
 def _escape_invalid_escapes_in_strings(text: str) -> str:
-    """Escape backslashes not starting a valid JSON escape sequence inside string literals."""
     valid_escapes = {'"', "\\", "/", "b", "f", "n", "r", "t", "u"}
     out: list[str] = []
     in_string = False
@@ -76,7 +76,6 @@ def _escape_invalid_escapes_in_strings(text: str) -> str:
 
 
 def _close_truncated_json(text: str) -> str:
-    """Best-effort closure if token limit truncated the JSON mid-string or mid-structure."""
     repaired = _escape_invalid_escapes_in_strings(text)
     in_string = False
     stack: list[str] = []
@@ -238,6 +237,7 @@ async def generate_and_verify_key(raw_text: Any, paper_id: str) -> AnswerKey:
 async def evaluate_student_paper(
     answer_key: AnswerKey,
     wrapped_student_text: Any,
+    submission_id: str | None = None,
 ) -> PaperEvaluation:
     clean_paper_id = answer_key.paper_id.strip()
     wrapped_str = (
@@ -301,4 +301,8 @@ async def evaluate_student_paper(
     })
     evaluation = _parse_json_to_model(str(response.content), PaperEvaluation)
     evaluation.paper_id = clean_paper_id
+
+    if submission_id:
+        record_grade_outcome(submission_id, evaluation.overall_confidence)
+
     return evaluation

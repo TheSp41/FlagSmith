@@ -2,6 +2,7 @@ from app.models.schemas import AnswerKey
 from app.services import (
     confidenceService,
     dbService,
+    flagSmithService,
     llmService,
     ocr,
     securityService,
@@ -60,8 +61,13 @@ async def process_grading_job(
             )
             return
 
+        # 1. Pass job_id so Flagsmith deterministically assigns ocr_pipeline_experiment
         ocr_result = await ocr.extract_text_from_bytes(
-            file_bytes, filename, content_type, enhance_scan=True
+            file_bytes,
+            filename,
+            content_type,
+            enhance_scan=True,
+            submission_id=job_id,
         )
         if not ocr_result.text:
             await dbService.update_job(
@@ -81,10 +87,20 @@ async def process_grading_job(
         )
         evaluation = securityService.apply_security_flags(evaluation)
 
+        # 2. Track conversion in Flagsmith using the exact same job_id
+        flagSmithService.record_grade_outcome(
+            submission_id=job_id,
+            confidence=evaluation.overall_confidence,
+        )
+
+        # 3. Attach variant metadata to the stored job result for easy demo visibility
+        result_payload = evaluation.model_dump()
+        result_payload["ocr_variant"] = ocr_result.ocr_variant
+
         await dbService.update_job(
             job_id,
             status="completed",
-            result=evaluation.model_dump(),
+            result=result_payload,
         )
     except Exception as exc:
         await dbService.update_job(job_id, status="failed", error=str(exc))
